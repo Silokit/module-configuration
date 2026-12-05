@@ -2,6 +2,8 @@
 
 ## Unreleased (0.1.0-dev)
 
+- `ConfigurationPgTest` passes on local PostgreSQL 18 on 5 Dec 2026 (3 tests); a replay is compared in canonical JSON, since jsonb reorders keys.
+
 - **Settings and secrets, adoption track T3.3 (D48).** `ConfigurationModule` (provider,
   `$kit->extension('configuration')`), `Definitions`, `SiloSettings` (contracts `Settings`: layers, history,
   rollback, approved sensitive changes, a per-Silo cache), `Secrets\SealedSecrets` (contracts `SecretStore`,

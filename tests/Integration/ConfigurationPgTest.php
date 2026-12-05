@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace SiloKit\Configuration\Tests\Integration;
 
+use SiloKit\Contracts\Json\CanonicalJson;
 use SiloKit\Configuration\Definitions;
 use SiloKit\Configuration\Postgres\PgRecords;
 use SiloKit\Configuration\Secrets\SealedSecrets;
@@ -43,7 +44,8 @@ final class ConfigurationPgTest extends PgTestCase
         $a = Contexts::service('SILO-CONF-A');
         $key = self::key();
         $v1 = $this->settings->set($a, ['key' => 'shop.codes.daily_cap', 'value' => 4, 'reason' => 'Pilot.'], $key);
-        self::assertSame($v1, $this->settings->set($a, ['key' => 'shop.codes.daily_cap', 'value' => 4, 'reason' => 'Pilot.'], $key), 'replayed');
+        // JSON objects are unordered and jsonb reorders keys: a replay has the same members, in canonical order.
+        self::assertSame(CanonicalJson::encode($v1), CanonicalJson::encode($this->settings->set($a, ['key' => 'shop.codes.daily_cap', 'value' => 4, 'reason' => 'Pilot.'], $key)), 'replayed');
         $this->settings->set($a, ['key' => 'shop.safety.blocked_terms', 'value' => ['spam', 'scam'], 'reason' => 'x'], self::key());
         $this->settings->set($a, ['key' => 'shop.payouts.minimum_display', 'value' => ['amount' => '2500', 'currency' => 'ZAR'], 'reason' => 'x'], self::key());
         $this->settings->set($a, ['key' => 'shop.codes.daily_cap', 'value' => 6, 'reason' => 'x'], self::key());

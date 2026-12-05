@@ -1,6 +1,6 @@
 # silokit/module-configuration: Configuration
 
-> **Status: IN DEVELOPMENT (adoption track T3.3, [D48](https://github.com/Silokit/docs/blob/main/decisions.md#d48)). Settings, history, rollback and the secret sources are unit-tested; the PostgreSQL migration is written but has not run, and approving a sensitive setting end to end needs Core at `62459a1` or later and has not been run (§12). Not released.**
+> **Status: IN DEVELOPMENT (adoption track T3.3, [D48](https://github.com/Silokit/docs/blob/main/decisions.md#d48)). Settings, history, rollback and the secret sources are unit-tested; the PostgreSQL migration passes its integration test, and approving a sensitive setting end to end needs Core at `62459a1` or later and has not been run (§12). Not released.**
 
 | | |
 | --- | --- |
@@ -96,8 +96,8 @@ SILOKIT_TEST_PG_DSN='pgsql:host=localhost;port=5432;dbname=postgres' SILOKIT_TES
 ## 12. Development status
 
 - **Built and tested (unit and conformance, 41 tests):** `Definitions` (boot checks: unknown fields, duplicates, application values that do not fit or are not allowed at that layer); `SiloSettings` with rules configuration.layers, history, rollback (a version whose value no longer fits its definition is refused), sensitive (approved change bound to the exact change), cache staleness, Policy, audit, events and idempotency; `SealedSecrets` (sealing and binding, master key rotation, keyed request hash, status without the value); `ScopedSecrets` with the environment and key-directory sources; `ConfigurationModule` boot. A conformance test checks that every document and event the module emits validates against the pinned contracts, and that the migration's key check matches the contract's. 23 mutations of the rules are all caught.
-- **Written, not yet run:** Silo migration `0001_settings` and `Postgres\PgRecords`, with `tests/Integration/ConfigurationPgTest` (round trip with history, isolation between Silos, sealed secrets in the database, the database's refusals). It skips without PostgreSQL.
-- **Not yet run end to end:** approving a sensitive setting through Core. Core accepts change type `configuration` from `62459a1` ([D49](https://github.com/Silokit/docs/blob/main/decisions.md#d49), Hub migration 0009); its PostgreSQL test has not run. The proposal's `proposed_after_state` must be exactly `{key, silo_id, value}`, whose digest is `SettingRules::changeDigest`. With an older Core, such a change is refused (fails closed).
+- **Integration-tested on local PostgreSQL 18 on 5 Dec 2026 (3 tests):** Silo migration `0001_settings` and `Postgres\PgRecords`, with `tests/Integration/ConfigurationPgTest` (round trip with history, isolation between Silos, sealed secrets in the database, the database's refusals). It skips without PostgreSQL.
+- **Not yet run end to end:** approving a sensitive setting through Core. Core accepts change type `configuration` from `62459a1` ([D49](https://github.com/Silokit/docs/blob/main/decisions.md#d49), Hub migration 0009), and Core's tests propose and refuse that type in PostgreSQL; no test yet drives a sensitive setting from this module through a real Core. The proposal's `proposed_after_state` must be exactly `{key, silo_id, value}`, whose digest is `SettingRules::changeDigest`. With an older Core, such a change is refused (fails closed).
 - **Not built:** everything under "Later" in §2.
 
 ## 13. Where to start
