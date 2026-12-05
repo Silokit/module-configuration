@@ -1,6 +1,6 @@
 {
     "name": "silokit/module-configuration",
-    "description": "SiloKit Configuration (Application Platform, the App Platform milestone; SK-ARCH-13): Application and Silo runtime settings. Skeleton only.",
+    "description": "SiloKit Configuration (D48): a Silo's typed, layered runtime settings with history, rollback and approval for sensitive ones, and secrets behind vault references in a sealed store. The PostgreSQL migration has not run yet.",
     "type": "library",
     "license": "proprietary",
     "keywords": [
@@ -22,6 +22,8 @@
     "prefer-stable": true,
     "require": {
         "php": "^8.2",
+        "ext-pdo": "*",
+        "ext-sodium": "*",
         "silokit/module-core-contracts": "^0.1@dev"
     },
     "require-dev": {
@@ -53,7 +55,8 @@
         },
         "silokit": {
             "module-type": "configuration",
-            "contracts-version": "0.2.0"
+            "contracts-version": "0.2.0",
+            "provider": "SiloKit\\Configuration\\ConfigurationModule"
         }
     }
 }

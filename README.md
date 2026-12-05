@@ -1,108 +1,113 @@
 # silokit/module-configuration: Configuration
 
-> **Status: SCAFFOLD. Interfaces and implementation are not yet complete. Read the architecture and open decisions before contributing.**
+> **Status: IN DEVELOPMENT (adoption track T3.3, [D48](https://github.com/Silokit/docs/blob/main/decisions.md#d48)). Settings, history, rollback and the secret sources are unit-tested; the PostgreSQL migration is written but has not run, and sensitive settings cannot be changed until Core accepts the `configuration` change type (§14). Not released.**
 
 | | |
 | --- | --- |
 | **Module ID** | `configuration` (`$kit->extension('configuration')`) |
 | **Composer** | `silokit/module-configuration` |
 | **Platform** | Application Platform |
-| **Scheduled** | Application Platform milestone ([D33](https://github.com/Silokit/docs/blob/main/decisions.md#d33)) |
-| **Status** | SCAFFOLDED, 0.1.0-dev, not released |
+| **Scheduled** | Application Platform milestone ([D33](https://github.com/Silokit/docs/blob/main/decisions.md#d33)); built early on the adoption track ([D38](https://github.com/Silokit/docs/blob/main/decisions.md#d38) T3.3, [D48](https://github.com/Silokit/docs/blob/main/decisions.md#d48)) |
+| **Status** | IN DEVELOPMENT, 0.1.0-dev, not released |
 | **Owner** | TBD (`silokit-configuration`) |
-| **Architecture** | [SK-ARCH-13 v13.0 Rev 3](https://github.com/Silokit/docs/blob/main/spec/sk-arch-13-r3-PROPOSED.md) §8.8; this module approved by the BDFL on 3 Dec 2026 ([D37](https://github.com/Silokit/docs/blob/main/decisions.md#d37)) |
+| **Architecture** | [SK-ARCH-13 v13.0 Rev 3](https://github.com/Silokit/docs/blob/main/spec/sk-arch-13-r3-PROPOSED.md) §8.8; this module approved by the BDFL on 3 Dec 2026 ([D37](https://github.com/Silokit/docs/blob/main/decisions.md#d37)); scope of this first version: contracts amendment v12.1.16 (D48) |
 
 ## 1. Purpose
 
-Manage versioned, scoped application and Silo runtime settings, with history, approval and rollback.
+Give an application and its modules typed, versioned runtime settings, with a history and rollback per Silo, and give module code the secrets it needs by reference, without the secret values ever passing through settings, logs, events or the API.
 
 ## 2. What this module must achieve
 
-- Configuration schemas and validation
-- Global, application and Silo-scoped configuration
-- Secret references (never secret values)
-- Change history, approvals and rollout
-- Versioning and rollback
+Built in this version (D48):
+
+- Typed setting definitions, declared by the application and its modules and checked at boot (rule configuration.definition)
+- Three layers, resolved per read: the definition's default, then the application's value, then the Silo's (G2; rule configuration.layers)
+- Silo values set, cleared and rolled back through the API, each change a new, append-only version with a reason (rule configuration.history)
+- Sensitive settings changed only with an approved change of type `configuration` bound to the exact change (G6)
+- A per-Silo cache with a bounded staleness (default 30 seconds)
+- Secrets named by `vault://` references (G3): a sealed per-Silo store an operator writes to, environment variables and a key directory as further sources
+- Secrets revealed only to module code, and only within the prefixes its manifest declares (G4)
+
+Later (SK-ARCH-13 §8.8; not in this version):
+
+- Global (Hub) settings shared by every Silo
+- Staged rollout of a change across Silos
+- External vaults as secret sources
 
 ## 3. Scope and ownership
 
-Runtime settings and their history.
+Setting definitions, the Silo layer and its versions, the sealed secret store and the secret sources.
 
 ## 4. Non-responsibilities
 
 - `silokit.yaml` and its production rules, which stay with Core (D31 C11)
-- Secret values (the vault)
-- Weakening any Core security invariant
+- Settings that storage and communications keep in their own tables (G7)
+- What each setting means: the application or module that defines it owns that
+- Weakening any Core security invariant: keys under `silokit`, `core`, `security`, `ledger` and `payment` are reserved (G5)
 
 ## 5. Consumers
 
-Every module and app; the Admin. Applications never import this module's classes: they reach it through Core
-(`$kit->extension('configuration')`), and `silokit module install configuration` adds it to their `composer.json`.
+Every module and application; the Admin. Applications never import this module's classes: they reach it through Core (`$kit->extension('configuration')->settings` and `->secretStore`), and `silokit module install configuration` adds it to their `composer.json`. Module code gets its secrets through `->secretsFor(<its manifest's secret prefixes>)` until Core hands each module its own (§14).
 
 ## 6. Dependencies
 
-- `silokit/module-core-contracts` (the only build-time dependency, D27)
-- Core Policy and Audit; the vault for secret references
+- `silokit/module-core-contracts` (the only build-time dependency, D27); `ext-sodium`
+- Core Policy, Audit, units of work and approved changes
 
-Dependencies between modules go through declared contracts, never another module's classes or
-tables (SK-ARCH-13 §20). The manifest declares no module dependencies yet.
+Dependencies between modules go through declared contracts, never another module's classes or tables (SK-ARCH-13 §20). The manifest declares no module dependencies.
 
 ## 7. Public contracts and capabilities
 
 | Capability | Contract | Status |
 | --- | --- | --- |
-| `configuration.extension` | `SiloKit\Contracts\Module\Extension` (Registry entry: `ConfigurationExtension`) | Implemented (placeholder) |
-| The responsibilities in §2 | To be drafted in `Silokit/contracts`, then `module-core-contracts` | Proposed |
+| `configuration.settings` | `SiloKit\Contracts\Configuration\Settings` (`value`, `setting`, `settings`, `versions`; `set`, `clear`, `rollback`), implemented by `SiloSettings` | Implemented; unit and conformance tested |
+| `configuration.secret_store` | `SiloKit\Contracts\Configuration\SecretStore` (`status`, `set`, `clear`), implemented by `Secrets\SealedSecrets` | Implemented; unit tested |
+| `configuration.secrets` | `SiloKit\Contracts\Secrets\Secrets` (`reveal`), implemented by `Secrets\ScopedSecrets` over `SealedSecrets`, `EnvironmentSecrets` and `KeyDirectorySecrets` | Implemented; unit tested |
+
+Configuration (the `configuration` section): `definitions` (contracts `configuration/definition` documents), `values` (the application layer, key ⇒ value), `max_staleness_seconds` (0–3600, default 30), `secret_sources` (order to look in; default `sealed`, `environment`, `key_directory`), `environment_secrets` (reference ⇒ environment variable), `key_directory` and `master_key_id`; at runtime, from the environment, never `silokit.yaml`: `secrets.master` (key id ⇒ key of at least 32 bytes; earlier keys still open what they sealed).
 
 ## 8. Events
 
-Proposed: `configuration.changed`. Every event is versioned, carries Silo and correlation context, goes through the
-Outbox and never carries secrets (SK-ARCH-13 §13).
+Publishes `SettingChanged.v1` through the Outbox for every Silo change: key, owner, layer, version, change and whether the setting is sensitive. Never the value.
 
 ## 9. Security and isolation
 
-Changes that affect privileged behaviour need authorization and audit. Validation rejects any setting that would weaken a Core invariant.
+- Policy: `READ` and `CONFIGURE` on `setting` and on `secret`; changing a sensitive setting and setting or removing a secret are sensitive actions.
+- Audit: every change with its reason, and the value before and after for settings; for secrets only whether one was set and its fingerprint.
+- Secrets are sealed with XChaCha20-Poly1305 under a per-Silo key derived from a master key held outside the database, bound to the reference, Silo and key id. The API never returns a secret, only its status and a keyed 16-hex fingerprint.
+- The request hash used for idempotency of secret writes is keyed (HMAC), so it reveals nothing about the value.
+- A module can reveal only references under the prefixes its manifest declares; without a Silo context the sealed store is not consulted.
 
-Deny by default: every action passes Core Policy and is audited. Never Raw: no raw database, HTTP,
-shell or environment access outside approved adapters; Sniffer Dog's install scan enforces this.
-The manifest grants **no** database, network, secret or Policy-action permissions yet; widen it only
-together with the code and tests that need it.
+The manifest grants database access through Core, Policy actions `CONFIGURE` and `READ`, and `vault://configuration`, and declares no network hosts.
 
 ## 10. Persistence and lifecycle
 
-Settings and versions in the Silo database (global settings in the Hub). Migrations only add; Core runs them (D31 C5). Every business table carries
-`silo_id` and is protected with `silokit_protect_table()`.
+Silo migration `0001_settings`: `configuration_versions`, `configuration_secrets`, `configuration_requests`, each carrying `silo_id` and protected with `silokit_protect_table()`. Its checks and triggers enforce what the rules say: versions are never changed or removed, each key's versions run 1, 2, 3 without gaps, keys have the contract's form and avoid the reserved owners, each change type carries what it should (a set has a value, a clear none, a rollback names an earlier version), and a number is an integer, never a float. Migrations only add; Core runs them.
 
 ## 11. Testing and conformance
 
-Invalid or invariant-weakening settings refused; rollback restores the previous version.
-
-Each module needs unit, integration (PostgreSQL), contract/conformance, failure-mode and
-Silo-isolation tests (SK-ARCH-13 §22.2). Adapters must pass the canonical conformance suite (§22.6).
+```bash
+COMPOSER=composer.local.json composer install   # path repos to ../module-core-contracts and ../module-core
+git clone https://github.com/Silokit/contracts .contracts && git -C .contracts checkout "$(jq -r .commit contracts.lock.json)"
+composer test
+SILOKIT_TEST_PG_DSN='pgsql:host=localhost;port=5432;dbname=postgres' SILOKIT_TEST_PG_USER=... composer test   # with PostgreSQL
+```
 
 ## 12. Development status
 
-- **Exists:** the Registry entry (`src/Configuration/ConfigurationExtension.php`), a least-privilege manifest
-  (`silokit-module.json`), a unit test that the extension and manifest names match, a conformance
-  test that validates the manifest against contracts 0.2.0, and CI.
-- **Missing:** everything in §2. Nothing in §2 is built.
-- **Verified:** `composer test` passes; Core's Registry accepts the module.
+- **Built and tested (unit and conformance, 41 tests):** `Definitions` (boot checks: unknown fields, duplicates, application values that do not fit or are not allowed at that layer); `SiloSettings` with rules configuration.layers, history, rollback (a version whose value no longer fits its definition is refused), sensitive (approved change bound to the exact change), cache staleness, Policy, audit, events and idempotency; `SealedSecrets` (sealing and binding, master key rotation, keyed request hash, status without the value); `ScopedSecrets` with the environment and key-directory sources; `ConfigurationModule` boot. A conformance test checks that every document and event the module emits validates against the pinned contracts, and that the migration's key check matches the contract's. 23 mutations of the rules are all caught.
+- **Written, not yet run:** Silo migration `0001_settings` and `Postgres\PgRecords`, with `tests/Integration/ConfigurationPgTest` (round trip with history, isolation between Silos, sealed secrets in the database, the database's refusals). It skips without PostgreSQL.
+- **Blocked:** changing a sensitive setting. Core does not yet accept approved changes of type `configuration`, so such a change is refused (fails closed).
+- **Not built:** everything under "Later" in §2.
 
 ## 13. Where to start
 
-1. Read this README, `docs/architecture.md` and SK-ARCH-13 §8.8.
-2. Draft the setting schema and scope rules
-3. Write the “cannot weaken security” validation tests
-4. Add Silo-isolation and Policy tests before any feature code.
-5. Open an ADR in `docs/decisions/` before changing a boundary above.
-
-```bash
-COMPOSER=composer.local.json composer install   # path repos to ../module-core-contracts and ../module-core
-git clone https://github.com/Silokit/contracts .contracts && git -C .contracts checkout v0.2.0
-composer test
-```
+1. Read this README, `docs/architecture.md`, contracts amendment v12.1.16 and SK-ARCH-13 §8.8.
+2. `src/Configuration/SiloSettings.php` is the settings service, `src/Configuration/Secrets/` the secrets; `database/migrations/silo/0001_settings.sql` holds the rules again in the database.
+3. Open an ADR in `docs/decisions/` before changing a boundary above.
 
 ## 14. Open decisions
 
-- Which settings are global vs per Silo
-- Every interface below is proposed until it is approved in `Silokit/contracts`.
+- How Core widens its approved-change types (its Hub migration's CHECK) under the Migrator's add-only rules, so that sensitive settings can be approved
+- Core handing each module its own scoped `Secrets` at boot, instead of the framework integration calling `secretsFor()`
+- Global (Hub) settings and staged rollout

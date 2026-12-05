@@ -7,19 +7,36 @@
     "dependencies": [],
     "capabilities": [
         {
-            "id": "configuration.extension",
-            "extension_contract": "SiloKit\\Contracts\\Module\\Extension",
-            "extension_contract_version": "0.2.0"
+            "id": "configuration.settings",
+            "extension_contract": "SiloKit\\Contracts\\Configuration\\Settings",
+            "extension_contract_version": "0.1.0"
+        },
+        {
+            "id": "configuration.secret_store",
+            "extension_contract": "SiloKit\\Contracts\\Configuration\\SecretStore",
+            "extension_contract_version": "0.1.0"
+        },
+        {
+            "id": "configuration.secrets",
+            "extension_contract": "SiloKit\\Contracts\\Secrets\\Secrets",
+            "extension_contract_version": "0.1.0"
         }
     ],
     "permissions": {
-        "database": "none",
+        "database": "via_core_repositories",
         "network_hosts": [],
-        "secrets": [],
-        "actions": []
+        "secrets": [
+            "vault://configuration"
+        ],
+        "actions": [
+            "CONFIGURE",
+            "READ"
+        ]
     },
     "events": {
-        "publishes": [],
+        "publishes": [
+            "SettingChanged"
+        ],
         "subscribes": []
     },
     "owner": "silokit-configuration",
