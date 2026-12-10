@@ -49,6 +49,24 @@ final class DocumentsConformanceTest extends ContractsTestCase
         $docs[] = ['version', $settings->set($app, ['key' => 'shop.payouts.minimum', 'value' => $money, 'reason' => 'x', 'change_id' => 'chg_01JFVR8Z0000000000000000C1'], $key())];
         $approvals->approved[] = ['chg_01JFVR8Z0000000000000000C2', 'configuration', SettingRules::changeDigest(SiloId::of('SILO-SHOP'), 'shop.storage.credentials', 'vault://storage/aws')];
         $docs[] = ['version', $settings->set($app, ['key' => 'shop.storage.credentials', 'value' => 'vault://storage/aws', 'reason' => 'x', 'change_id' => 'chg_01JFVR8Z0000000000000000C2'], $key())];
+        // D51: places. card_enabled and daily_limit are scoped to `branch`.
+        $docs[] = ['version', $settings->set($app, ['key' => 'shop.payments.card_enabled', 'scope' => 'branch:park-station', 'value' => false, 'reason' => 'x'], $key())];
+        $docs[] = ['version', $settings->set($app, ['key' => 'shop.payments.card_enabled', 'scope' => 'branch:mbare', 'value' => false, 'reason' => 'x'], $key())];
+        $docs[] = ['version', $settings->clear($app, ['key' => 'shop.payments.card_enabled', 'scope' => 'branch:mbare', 'reason' => 'x'], $key())];
+        $docs[] = ['version', $settings->rollback($app, ['key' => 'shop.payments.card_enabled', 'scope' => 'branch:mbare', 'version' => 1, 'reason' => 'x'], $key())];
+        $limit = ['amount' => '50000', 'currency' => 'ZAR'];
+        $approvals->approved[] = ['chg_01JFVR8Z0000000000000000C3', 'configuration', SettingRules::changeDigest(SiloId::of('SILO-SHOP'), 'shop.orders.daily_limit', $limit, 'branch:mbare')];
+        $docs[] = ['version', $settings->set($app, ['key' => 'shop.orders.daily_limit', 'scope' => 'branch:mbare', 'value' => $limit, 'reason' => 'x', 'change_id' => 'chg_01JFVR8Z0000000000000000C3'], $key())];
+        $docs[] = ['setting', $settings->setting($app, 'shop.payments.card_enabled', 'branch:park-station')];
+        $docs[] = ['setting', $settings->setting($app, 'shop.payments.card_enabled', 'store:park-station')];
+        foreach ($settings->settings($app, 'branch:mbare') as $s) {
+            $docs[] = ['setting', $s];
+        }
+        foreach ($settings->versions($app, 'shop.payments.card_enabled', 'branch:mbare') as $v) {
+            $docs[] = ['version', $v];
+        }
+        $docs[] = ['overrides', $settings->overrides($app, 'shop.payments.card_enabled')];
+        $docs[] = ['overrides', $settings->overrides($app, 'shop.orders.note')];
         foreach ($settings->settings($app) as $s) {
             $docs[] = ['setting', $s];
         }
@@ -71,7 +89,7 @@ final class DocumentsConformanceTest extends ContractsTestCase
         foreach ($vectors['definitions_by_key'] as $d) {
             $check($d, 'schemas/configuration/definition.schema.json');
         }
-        self::assertCount(7, $work->events);
+        self::assertCount(7 * 2 + 5, $work->events, 'Silo-layer changes publish v1 and v2; a place\'s change only v2');
         foreach ($work->events as $event) {
             $check($event->data, "events/{$event->type}.v{$event->version}.schema.json");
         }
@@ -84,6 +102,8 @@ final class DocumentsConformanceTest extends ContractsTestCase
         self::assertStringContainsString("key ~ '" . $schema['pattern'] . "'", $sql);
         self::assertStringContainsString("key !~ '" . $schema['not']['pattern'] . "'", $sql);
         self::assertStringContainsString('char_length(key) <= ' . $schema['maxLength'], $sql);
+        $scope = self::json('schemas/configuration/scope-ref.schema.json');
+        self::assertStringContainsString("scope ~ '" . $scope['pattern'] . "'", (string) file_get_contents(\dirname(__DIR__, 2) . '/database/migrations/silo/0002_setting_scopes.sql'));
         $secretRef = self::json('schemas/common/secret-ref.schema.json');
         self::assertStringContainsString("ref ~ '" . $secretRef['pattern'] . "'", $sql);
     }

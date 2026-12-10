@@ -2,6 +2,16 @@
 
 ## Unreleased (0.1.0-dev)
 
+- **Settings per place (D51, amendment v12.1.18).** Contracts pinned at `951297a` (configuration 0.2.0). A
+  definition may name a `scope_type`; `SiloSettings` resolves default < application < Silo < place for a read
+  that names a place of that type, changes a place's value through `set`/`clear`/`rollback` with `scope`
+  (versions per key and place), lists places with their own value (`overrides`), binds a sensitive change's
+  approval to the place, gives Policy and Audit the `scope`, caches per (Silo, place), and publishes
+  `SettingChanged.v2` for every change plus `v1` for Silo-layer changes. Silo migration
+  `0002_setting_scopes` adds `configuration_place_versions` (a table of its own rather than a column on
+  `configuration_versions`, because 0001's `UNIQUE (silo_id, key, version)` would need a DROP, which Core's
+  Migrator refuses). 59 tests, including 4 PostgreSQL tests, pass on PostgreSQL 16 (Docker), 10 Dec 2026.
+
 - `ConfigurationPgTest` passes on local PostgreSQL 18 on 5 Dec 2026 (3 tests); a replay is compared in canonical JSON, since jsonb reorders keys.
 
 - **Settings and secrets, adoption track T3.3 (D48).** `ConfigurationModule` (provider,

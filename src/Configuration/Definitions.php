@@ -30,7 +30,7 @@ final class Definitions
                 throw ContractViolation::validation('A setting definition is an object.');
             }
             $unknown = array_diff(array_keys($d), ['key', 'type', 'description', 'default', 'overridable_at', 'sensitive', 'min', 'max',
-                'max_length', 'pattern', 'enum', 'max_items', 'item_max_length', 'currency', 'min_amount', 'max_amount', 'ref_prefix']);
+                'max_length', 'pattern', 'enum', 'max_items', 'item_max_length', 'currency', 'min_amount', 'max_amount', 'ref_prefix', 'scope_type']);
             if ($unknown !== []) {
                 throw ContractViolation::validation('Unknown definition fields: ' . implode(', ', $unknown) . '.');
             }

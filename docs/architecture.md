@@ -18,7 +18,7 @@ module-configuration ──build-time──► module-core-contracts ──pinne
 
 ## Boundaries
 
-**Owns:** Setting definitions, the Silo layer and its versions; the sealed secret store and the secret sources (D48 G3).
+**Owns:** Setting definitions, the Silo layer and each place's layer (D51) with their versions; the sealed secret store and the secret sources (D48 G3).
 
 **Does not own:**
 
@@ -28,7 +28,7 @@ module-configuration ──build-time──► module-core-contracts ──pinne
 
 ## Design notes
 
-- Layers resolve per read: default < application < Silo (D48 G2). The Silo layer is append-only versions; a rollback is a new version.
+- Layers resolve per read: default < application < Silo (D48 G2) < place (D51, only for a read naming a place of the definition's `scope_type`). Each layer is append-only versions, counted per key and place; a rollback is a new version.
 - Secrets are referenced as `vault://…`; settings hold references, never values. Module code reveals through a `Secrets` scoped to its manifest's prefixes (G4). Sources are consulted in a configured order; the sealed store needs a Silo context.
 - No provider or network call; every change runs in one Core unit of work with audit and outbox.
 

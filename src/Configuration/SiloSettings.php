@@ -25,18 +25,24 @@ use SiloKit\Contracts\Policy\PolicyRequest;
 use SiloKit\Contracts\Time\Clock;
 
 /**
- * A Silo's settings (contracts Settings; D48; rules configuration.*): definitions and the application
- * layer from boot, the Silo layer as an append-only history in the Silo database.
+ * A Silo's settings (contracts Settings; D48, D51; rules configuration.*): definitions and the application
+ * layer from boot, the Silo layer and each place's (scope's) layer as append-only histories in the Silo
+ * database, versioned per (key, scope).
  *
- * Policy on `setting` (attributes key, owner): READ, CONFIGURE (audited when allowed). A sensitive
- * setting's change also needs Core's approved change of type `configuration`, bound to the digest of
- * {silo_id, key, value}. value() is the application's own read: no Policy, no audit, cached.
+ * Policy on `setting` (attributes key, owner, and scope for a place): READ, CONFIGURE (audited when
+ * allowed). A sensitive setting's change also needs Core's approved change of type `configuration`, bound
+ * to the digest of {silo_id, key, value}, plus scope for a place. value() is the application's own read:
+ * no Policy, no audit, cached per (Silo, scope). Changes publish SettingChanged.v2, and v1 too for the
+ * Silo layer during the migration.
  */
 final class SiloSettings implements Settings
 {
     private const PRODUCER = 'module-configuration';
 
-    /** @var array<string, array{at: int, latest: array<string, array<string, mixed>>}> silo => cache */
+    /** Cache entries kept before the cache is dropped whole: one per Silo and per place read. */
+    private const CACHE_ENTRIES = 1000;
+
+    /** @var array<string, array{at: int, latest: array<string, array<string, mixed>>}> "silo\0scope" => cache */
     private array $cache = [];
 
     public function __construct(
@@ -53,54 +59,87 @@ final class SiloSettings implements Settings
         }
     }
 
-    public function value(SiloContext $context, string $key): mixed
+    public function value(SiloContext $context, string $key, ?string $scope = null): mixed
     {
         $d = $this->definition($key);
-        $now = $this->clock->now()->value->getTimestamp();
-        $silo = $context->siloId->value;
-        if (!isset($this->cache[$silo]) || $this->maxStalenessSeconds === 0 || $now - $this->cache[$silo]['at'] >= $this->maxStalenessSeconds) {
-            $this->cache[$silo] = ['at' => $now, 'latest' => $this->work->run($context, fn (WorkTransaction $tx): array => $this->records->allLatest($tx))];
+        $scope = $this->scope($scope);
+        $layers = ['application' => $this->definitions->application($key), 'silo' => $this->cached($context, null)[$key]['value'] ?? null];
+        if (SettingRules::appliesTo($d, $scope)) {
+            $layers['scope'] = $this->cached($context, $scope)[$key]['value'] ?? null;
         }
 
-        return SettingRules::resolve($d, ['application' => $this->definitions->application($key), 'silo' => $this->cache[$silo]['latest'][$key]['value'] ?? null])[0];
+        return SettingRules::resolve($d, $layers, $scope)[0];
     }
 
-    public function setting(SiloContext $context, string $key): array
+    public function setting(SiloContext $context, string $key, ?string $scope = null): array
     {
         $d = $this->definition($key);
+        $scope = $this->scope($scope);
 
-        return $this->work->run($context, function (WorkTransaction $tx) use ($context, $d): array {
-            $this->authorize($context, 'READ', $d['key']);
+        return $this->work->run($context, function (WorkTransaction $tx) use ($context, $d, $scope): array {
+            $place = SettingRules::appliesTo($d, $scope) ? $scope : null;
+            $this->authorize($context, 'READ', $d['key'], $place);
 
-            return $this->view($context, $d, $this->records->latest($tx, $d['key']));
+            return $this->view($context, $d, $this->records->latest($tx, $d['key'], null), $place,
+                $place === null ? null : $this->records->latest($tx, $d['key'], $place));
         });
     }
 
-    public function settings(SiloContext $context): array
+    public function settings(SiloContext $context, ?string $scope = null): array
     {
-        return $this->work->run($context, function (WorkTransaction $tx) use ($context): array {
-            $this->authorization->authorize(new PolicyRequest($context, 'READ', 'setting', null));
-            $latest = $this->records->allLatest($tx);
+        $scope = $this->scope($scope);
 
-            return array_values(array_map(fn (array $d): array => $this->view($context, $d, $latest[$d['key']] ?? null), $this->definitions->all()));
+        return $this->work->run($context, function (WorkTransaction $tx) use ($context, $scope): array {
+            $this->authorization->authorize(new PolicyRequest($context, 'READ', 'setting', null, $scope === null ? [] : ['scope' => $scope]));
+            $silo = $this->records->allLatest($tx, null);
+            $places = $scope === null ? [] : $this->records->allLatest($tx, $scope);
+
+            return array_values(array_map(function (array $d) use ($context, $scope, $silo, $places): array {
+                $place = SettingRules::appliesTo($d, $scope) ? $scope : null;
+
+                return $this->view($context, $d, $silo[$d['key']] ?? null, $place, $place === null ? null : ($places[$d['key']] ?? null));
+            }, $this->definitions->all()));
         });
     }
 
-    public function versions(SiloContext $context, string $key): array
+    public function versions(SiloContext $context, string $key, ?string $scope = null): array
     {
         $d = $this->definition($key);
+        $scope = $this->scope($scope);
+        if ($scope !== null && !SettingRules::appliesTo($d, $scope)) {
+            throw ContractViolation::validation("Setting {$d['key']} takes no value for {$scope}.");
+        }
+
+        return $this->work->run($context, function (WorkTransaction $tx) use ($context, $d, $scope): array {
+            $this->authorize($context, 'READ', $d['key'], $scope);
+
+            return $this->records->versions($tx, $d['key'], $scope);
+        });
+    }
+
+    public function overrides(SiloContext $context, string $key): array
+    {
+        $d = $this->definition($key);
+        if (!isset($d['scope_type'])) {
+            throw ContractViolation::validation("Setting {$d['key']} takes no values per place.");
+        }
 
         return $this->work->run($context, function (WorkTransaction $tx) use ($context, $d): array {
             $this->authorize($context, 'READ', $d['key']);
+            $overrides = [];
+            foreach ($this->records->overrides($tx, $d['key']) as $v) {
+                $overrides[] = ['scope' => $v['scope'], 'value' => $v['value'], 'version' => $v['version'], 'updated_at' => $v['created_at']];
+            }
+            usort($overrides, static fn (array $a, array $b): int => strcmp($a['scope'], $b['scope']));
 
-            return $this->records->versions($tx, $d['key']);
+            return ['key' => $d['key'], 'silo_id' => $context->siloId->value, 'scope_type' => $d['scope_type'], 'overrides' => $overrides];
         });
     }
 
     public function set(SiloContext $context, array $request, IdempotencyKey $key): array
     {
-        $this->shape($request, ['key', 'value', 'reason'], ['change_id']);
-        $d = $this->overridable($request['key']);
+        $this->shape($request, ['key', 'value', 'reason'], ['change_id', 'scope']);
+        $d = $this->overridable($request['key'], $request['scope'] ?? null);
         try {
             $value = SettingRules::checkValue($d, $request['value']);
         } catch (ContractViolation) {
@@ -112,12 +151,14 @@ final class SiloSettings implements Settings
 
     public function clear(SiloContext $context, array $request, IdempotencyKey $key): array
     {
-        $this->shape($request, ['key', 'reason'], ['change_id']);
-        $d = $this->overridable($request['key']);
+        $this->shape($request, ['key', 'reason'], ['change_id', 'scope']);
+        $d = $this->overridable($request['key'], $request['scope'] ?? null);
 
-        return $this->change($context, 'clearSetting', $request, $key, $d, function (?array $latest) use ($d): array {
+        return $this->change($context, 'clearSetting', $request, $key, $d, function (?array $latest) use ($d, $request): array {
             if ($latest === null || $latest['value'] === null) {
-                throw ContractViolation::validation("Setting {$d['key']} has no Silo override to clear.");
+                throw ContractViolation::validation(isset($request['scope'])
+                    ? "Setting {$d['key']} has no override for {$request['scope']} to clear."
+                    : "Setting {$d['key']} has no Silo override to clear.");
             }
 
             return ['clear', null, null];
@@ -126,14 +167,14 @@ final class SiloSettings implements Settings
 
     public function rollback(SiloContext $context, array $request, IdempotencyKey $key): array
     {
-        $this->shape($request, ['key', 'version', 'reason'], ['change_id']);
+        $this->shape($request, ['key', 'version', 'reason'], ['change_id', 'scope']);
         if (!\is_int($request['version']) || $request['version'] < 1) {
             throw ContractViolation::validation('A version is a positive integer.');
         }
-        $d = $this->overridable($request['key']);
+        $d = $this->overridable($request['key'], $request['scope'] ?? null);
 
         return $this->change($context, 'rollbackSetting', $request, $key, $d, function (?array $latest, WorkTransaction $tx) use ($d, $request): array {
-            $target = $this->records->version($tx, $d['key'], $request['version'])
+            $target = $this->records->version($tx, $d['key'], $request['scope'] ?? null, $request['version'])
                 ?? throw new SiloKitException(ErrorCode::ResourceNotFound, "Setting {$d['key']} has no version {$request['version']}.");
             if ($target['version'] === $latest['version']) {
                 throw ContractViolation::validation('That is already the current version.');
@@ -151,8 +192,8 @@ final class SiloSettings implements Settings
     }
 
     /**
-     * One change of the Silo layer, in one unit of work: replay, Policy, the approved change for a sensitive
-     * setting, the new version, Audit, the event, the idempotency record.
+     * One change of the Silo layer or of one place, in one unit of work: replay, Policy, the approved change
+     * for a sensitive setting, the new version, Audit, the events, the idempotency record.
      *
      * @param callable(?array, WorkTransaction): array{0: string, 1: mixed, 2: ?int} $decide change, value, rolled_back_to
      */
@@ -160,7 +201,8 @@ final class SiloSettings implements Settings
     {
         $requestHash = CanonicalJson::digest(['operation' => $operation, 'request' => $request + ['change_id' => null]]);
         $result = $this->work->run($context, function (WorkTransaction $tx) use ($context, $operation, $request, $key, $d, $decide, $requestHash): array {
-            $this->records->lock($tx, 'setting:' . $d['key']);
+            $scope = $request['scope'] ?? null;
+            $this->records->lock($tx, 'setting:' . $d['key'] . ($scope === null ? '' : '@' . $scope));
             $prior = $this->records->request($tx, $context->principal->id()->value, $operation, $key->hash());
             if ($prior !== null) {
                 if (!hash_equals($prior['request_hash'], $requestHash)) {
@@ -169,52 +211,93 @@ final class SiloSettings implements Settings
 
                 return $prior['result'];
             }
-            $this->authorize($context, 'CONFIGURE', $d['key'], sensitive: true);
-            $latest = $this->records->latest($tx, $d['key']);
+            $this->authorize($context, 'CONFIGURE', $d['key'], $scope, sensitive: true);
+            $latest = $this->records->latest($tx, $d['key'], $scope);
             [$change, $value, $rolledBackTo] = $decide($latest, $tx);
             $changeId = $request['change_id'] ?? null;
             if ($d['sensitive']) {
-                $this->requireApproval($context, $d['key'], $value, $changeId);
+                $this->requireApproval($context, $d['key'], $scope, $value, $changeId);
             } elseif ($changeId !== null) {
                 throw ContractViolation::validation("Setting {$d['key']} is not sensitive: it takes no change_id.");
             }
-            $version = [
-                'version_id' => Id::generate(IdType::SettingVersion)->value, 'silo_id' => $context->siloId->value, 'key' => $d['key'],
-                'version' => ($latest['version'] ?? 0) + 1, 'change' => $change, 'value' => $value, 'previous_value' => $latest['value'] ?? null,
+            $version = ['version_id' => Id::generate(IdType::SettingVersion)->value, 'silo_id' => $context->siloId->value]
+                + ($scope === null ? [] : ['scope' => $scope]) + [
+                'key' => $d['key'], 'version' => ($latest['version'] ?? 0) + 1, 'change' => $change, 'value' => $value, 'previous_value' => $latest['value'] ?? null,
                 'rolled_back_to' => $rolledBackTo, 'reason' => $request['reason'], 'changed_by' => $context->principal->id()->value,
                 'change_id' => $changeId, 'created_at' => $this->clock->now()->toString(),
             ];
             $this->records->addVersion($tx, $version);
+            $place = $scope === null ? [] : ['scope' => $scope];
             $tx->audit()->record($context, 'CONFIGURE', 'setting', $d['key'], AuditResult::Success, $request['reason'],
-                ['value' => $version['previous_value']], ['value' => $value, 'version' => $version['version'], 'change' => $change]);
-            $tx->outbox()->add(new EventEnvelope(Id::generate(IdType::Event), 'SettingChanged', 1, Scope::silo($context->siloId), 'setting', $d['key'],
-                $version['version'], $this->clock->now(), self::PRODUCER, $context->correlationId, null, $context->requestId,
-                ['key' => $d['key'], 'owner' => SettingRules::owner($d['key']), 'layer' => 'silo', 'version' => $version['version'],
-                    'change' => $change, 'sensitive' => $d['sensitive']]));
+                $place + ['value' => $version['previous_value']], $place + ['value' => $value, 'version' => $version['version'], 'change' => $change]);
+            $this->publish($context, $tx, $d, $scope, $version['version'], $change);
             $this->records->saveRequest($tx, $context->principal->id()->value, $operation, $key->hash(), $requestHash, $version);
 
             return $version;
         });
-        unset($this->cache[$context->siloId->value]); // rule configuration.cache: this process sees its own change at once
+        // Rule configuration.cache: this process sees its own change at once, at the Silo and every place.
+        foreach (array_keys($this->cache) as $entry) {
+            if (str_starts_with($entry, $context->siloId->value . "\0")) {
+                unset($this->cache[$entry]);
+            }
+        }
 
         return $result;
     }
 
-    private function requireApproval(SiloContext $context, string $key, mixed $value, mixed $changeId): void
+    /** SettingChanged.v2 for every change; v1 as well for a Silo-layer change while consumers migrate (D51 S4). */
+    private function publish(SiloContext $context, WorkTransaction $tx, array $d, ?string $scope, int $version, string $change): void
+    {
+        $data = ['key' => $d['key'], 'owner' => SettingRules::owner($d['key']), 'layer' => $scope === null ? 'silo' : 'scope'];
+        $tail = ['version' => $version, 'change' => $change, 'sensitive' => $d['sensitive']];
+        $aggregate = $scope === null ? $d['key'] : $d['key'] . '@' . $scope;
+        $event = fn (int $v, array $payload): EventEnvelope => new EventEnvelope(Id::generate(IdType::Event), 'SettingChanged', $v,
+            Scope::silo($context->siloId), 'setting', $aggregate, $version, $this->clock->now(), self::PRODUCER, $context->correlationId, null,
+            $context->requestId, $payload);
+        if ($scope === null) {
+            $tx->outbox()->add($event(1, $data + $tail));
+        }
+        $tx->outbox()->add($event(2, $data + ['scope' => $scope] + $tail));
+    }
+
+    /**
+     * The latest versions of one layer for value(), cached per (Silo, scope) for at most the staleness.
+     *
+     * @return array<string, array<string, mixed>>
+     */
+    private function cached(SiloContext $context, ?string $scope): array
+    {
+        $now = $this->clock->now()->value->getTimestamp();
+        $entry = $context->siloId->value . "\0" . ($scope ?? '');
+        if (!isset($this->cache[$entry]) || $this->maxStalenessSeconds === 0 || $now - $this->cache[$entry]['at'] >= $this->maxStalenessSeconds) {
+            if (\count($this->cache) >= self::CACHE_ENTRIES) {
+                $this->cache = [];
+            }
+            $this->cache[$entry] = ['at' => $now, 'latest' => $this->work->run($context, fn (WorkTransaction $tx): array => $this->records->allLatest($tx, $scope))];
+        }
+
+        return $this->cache[$entry]['latest'];
+    }
+
+    private function requireApproval(SiloContext $context, string $key, ?string $scope, mixed $value, mixed $changeId): void
     {
         if (!\is_string($changeId) || preg_match('/^chg_[0-9A-HJKMNP-TV-Z]{26}$/D', $changeId) !== 1) {
             throw new SiloKitException(ErrorCode::PolicyDenied, "Setting {$key} is sensitive: its change needs an approved change.");
         }
-        if (!$this->approvedChanges->approved($context, Id::of(IdType::Change, $changeId), 'configuration', SettingRules::changeDigest($context->siloId, $key, $value))) {
-            throw new SiloKitException(ErrorCode::PolicyDenied, "Change {$changeId} does not approve this value of {$key}.");
+        if (!$this->approvedChanges->approved($context, Id::of(IdType::Change, $changeId), 'configuration', SettingRules::changeDigest($context->siloId, $key, $value, $scope))) {
+            throw new SiloKitException(ErrorCode::PolicyDenied, "Change {$changeId} does not approve this value of {$key}" . ($scope === null ? '.' : " for {$scope}."));
         }
     }
 
-    /** @return array<string, mixed> contracts configuration/setting */
-    private function view(SiloContext $context, array $d, ?array $latest): array
+    /**
+     * @param string|null $scope a place of the definition's scope type, or null for the Silo's view
+     * @return array<string, mixed> contracts configuration/setting
+     */
+    private function view(SiloContext $context, array $d, ?array $latest, ?string $scope = null, ?array $placeLatest = null): array
     {
         $application = $this->definitions->application($d['key']);
         $silo = $latest['value'] ?? null;
+        $place = $placeLatest['value'] ?? null;
         $layers = [['layer' => 'default', 'value' => $d['default'], 'version' => null, 'updated_at' => null]];
         if ($application !== null) {
             $layers[] = ['layer' => 'application', 'value' => $application, 'version' => null, 'updated_at' => null];
@@ -222,15 +305,35 @@ final class SiloSettings implements Settings
         if ($silo !== null) {
             $layers[] = ['layer' => 'silo', 'value' => $silo, 'version' => $latest['version'], 'updated_at' => $latest['created_at']];
         }
-        [$value, $source] = SettingRules::resolve($d, ['application' => $application, 'silo' => $silo]);
+        if ($place !== null) {
+            $layers[] = ['layer' => 'scope', 'value' => $place, 'version' => $placeLatest['version'], 'updated_at' => $placeLatest['created_at']];
+        }
+        [$value, $source] = SettingRules::resolve($d, ['application' => $application, 'silo' => $silo, 'scope' => $place], $scope);
 
-        return ['key' => $d['key'], 'silo_id' => $context->siloId->value, 'type' => $d['type'], 'description' => $d['description'],
-            'sensitive' => $d['sensitive'], 'overridable_at' => $d['overridable_at'], 'layers' => $layers, 'value' => $value, 'source' => $source];
+        return ['key' => $d['key'], 'silo_id' => $context->siloId->value] + ($scope === null ? [] : ['scope' => $scope])
+            + ['type' => $d['type'], 'description' => $d['description'], 'sensitive' => $d['sensitive'], 'overridable_at' => $d['overridable_at']]
+            + (isset($d['scope_type']) ? ['scope_type' => $d['scope_type']] : [])
+            + ['layers' => $layers, 'value' => $value, 'source' => $source];
     }
 
-    private function authorize(SiloContext $context, string $action, string $key, bool $sensitive = false): void
+    private function authorize(SiloContext $context, string $action, string $key, ?string $scope = null, bool $sensitive = false): void
     {
-        $this->authorization->authorize(new PolicyRequest($context, $action, 'setting', $key, ['key' => $key, 'owner' => SettingRules::owner($key)]), $sensitive);
+        $attributes = ['key' => $key, 'owner' => SettingRules::owner($key)] + ($scope === null ? [] : ['scope' => $scope]);
+        $this->authorization->authorize(new PolicyRequest($context, $action, 'setting', $key, $attributes), $sensitive);
+    }
+
+    /** A named place, checked (rule configuration.scope); null for the Silo. */
+    private function scope(mixed $scope): ?string
+    {
+        if ($scope === null) {
+            return null;
+        }
+        if (!\is_string($scope)) {
+            throw ContractViolation::validation('A scope is <scope_type>:<id>.');
+        }
+        SettingRules::scopeRef($scope);
+
+        return $scope;
     }
 
     /** @return array<string, mixed> */
@@ -244,13 +347,15 @@ final class SiloSettings implements Settings
         return $this->definitions->get($key) ?? throw new SiloKitException(ErrorCode::ResourceNotFound, "No setting {$key} is defined.");
     }
 
-    /** @return array<string, mixed> */
-    private function overridable(mixed $key): array
+    /** The definition a change may touch at the layer it names (rule configuration.history). @return array<string, mixed> */
+    private function overridable(mixed $key, mixed $scope): array
     {
         $d = $this->definition($key);
-        if (!\in_array('silo', $d['overridable_at'], true)) {
+        $scope = $this->scope($scope);
+        if ($scope === null && !\in_array('silo', $d['overridable_at'], true)) {
             throw ContractViolation::validation("Setting {$d['key']} cannot be overridden for a Silo.");
         }
+        SettingRules::changeLayer($d, $scope);
 
         return $d;
     }

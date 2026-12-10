@@ -21,7 +21,7 @@ Give an application and its modules typed, versioned runtime settings, with a hi
 Built in this version (D48):
 
 - Typed setting definitions, declared by the application and its modules and checked at boot (rule configuration.definition)
-- Three layers, resolved per read: the definition's default, then the application's value, then the Silo's (G2; rule configuration.layers)
+- Layers, resolved per read: the definition's default, then the application's value, then the Silo's (G2; rule configuration.layers), then, for a read that names a place of the definition's `scope_type`, that place's (`<scope_type>:<id>`, such as `rank:park-station`; [D51](https://github.com/Silokit/docs/blob/main/decisions.md#d51))
 - Silo values set, cleared and rolled back through the API, each change a new, append-only version with a reason (rule configuration.history)
 - Sensitive settings changed only with an approved change of type `configuration` bound to the exact change (G6)
 - A per-Silo cache with a bounded staleness (default 30 seconds)
@@ -36,7 +36,7 @@ Later (SK-ARCH-13 §8.8; not in this version):
 
 ## 3. Scope and ownership
 
-Setting definitions, the Silo layer and its versions, the sealed secret store and the secret sources.
+Setting definitions, the Silo layer and each place's layer with their versions, the sealed secret store and the secret sources.
 
 ## 4. Non-responsibilities
 
@@ -68,7 +68,7 @@ Configuration (the `configuration` section): `definitions` (contracts `configura
 
 ## 8. Events
 
-Publishes `SettingChanged.v1` through the Outbox for every Silo change: key, owner, layer, version, change and whether the setting is sensitive. Never the value.
+Publishes `SettingChanged.v2` through the Outbox for every change: key, owner, layer, the place (`scope`, null for the Silo layer), version, change and whether the setting is sensitive. During the migration a Silo-layer change is also published as `SettingChanged.v1`. Never the value.
 
 ## 9. Security and isolation
 
@@ -82,7 +82,7 @@ The manifest grants database access through Core, Policy actions `CONFIGURE` and
 
 ## 10. Persistence and lifecycle
 
-Silo migration `0001_settings`: `configuration_versions`, `configuration_secrets`, `configuration_requests`, each carrying `silo_id` and protected with `silokit_protect_table()`. Its checks and triggers enforce what the rules say: versions are never changed or removed, each key's versions run 1, 2, 3 without gaps, keys have the contract's form and avoid the reserved owners, each change type carries what it should (a set has a value, a clear none, a rollback names an earlier version), and a number is an integer, never a float. Migrations only add; Core runs them.
+Silo migration `0001_settings`: `configuration_versions`, `configuration_secrets`, `configuration_requests`, each carrying `silo_id` and protected with `silokit_protect_table()`. Its checks and triggers enforce what the rules say: versions are never changed or removed, each key's versions run 1, 2, 3 without gaps, keys have the contract's form and avoid the reserved owners, each change type carries what it should (a set has a value, a clear none, a rollback names an earlier version), and a number is an integer, never a float. Silo migration `0002_setting_scopes` adds `configuration_place_versions`, each place's history, with the same rules per key and place (D51). Migrations only add; Core runs them.
 
 ## 11. Testing and conformance
 
@@ -96,7 +96,7 @@ SILOKIT_TEST_PG_DSN='pgsql:host=localhost;port=5432;dbname=postgres' SILOKIT_TES
 ## 12. Development status
 
 - **Built and tested (unit and conformance, 41 tests):** `Definitions` (boot checks: unknown fields, duplicates, application values that do not fit or are not allowed at that layer); `SiloSettings` with rules configuration.layers, history, rollback (a version whose value no longer fits its definition is refused), sensitive (approved change bound to the exact change), cache staleness, Policy, audit, events and idempotency; `SealedSecrets` (sealing and binding, master key rotation, keyed request hash, status without the value); `ScopedSecrets` with the environment and key-directory sources; `ConfigurationModule` boot. A conformance test checks that every document and event the module emits validates against the pinned contracts, and that the migration's key check matches the contract's. 23 mutations of the rules are all caught.
-- **Integration-tested on local PostgreSQL 18 on 5 Dec 2026 (3 tests):** Silo migration `0001_settings` and `Postgres\PgRecords`, with `tests/Integration/ConfigurationPgTest` (round trip with history, isolation between Silos, sealed secrets in the database, the database's refusals). It skips without PostgreSQL.
+- **Integration-tested on local PostgreSQL 18 on 5 Dec 2026 (3 tests):** Silo migration `0001_settings` and `Postgres\PgRecords`, with `tests/Integration/ConfigurationPgTest` (round trip with history, isolation between Silos, sealed secrets in the database, the database's refusals). It skips without PostgreSQL. With places (D51, migration 0002): 4 tests pass on PostgreSQL 16 in Docker, 10 Dec 2026.
 - **Not yet run end to end:** approving a sensitive setting through Core. Core accepts change type `configuration` from `62459a1` ([D49](https://github.com/Silokit/docs/blob/main/decisions.md#d49), Hub migration 0009), and Core's tests propose and refuse that type in PostgreSQL; no test yet drives a sensitive setting from this module through a real Core. The proposal's `proposed_after_state` must be exactly `{key, silo_id, value}`, whose digest is `SettingRules::changeDigest`. With an older Core, such a change is refused (fails closed).
 - **Not built:** everything under "Later" in §2.
 

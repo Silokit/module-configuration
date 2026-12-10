@@ -8,13 +8,13 @@ use SiloKit\Configuration\Records;
 use SiloKit\Contracts\Database\WorkTransaction;
 
 /**
- * Records in memory, for unit tests only, keyed by Silo like row-level security would scope them. It
- * refuses what Silo migration 0001 refuses (a version out of sequence), so the service cannot rely on
- * the database alone.
+ * Records in memory, for unit tests only, keyed by Silo like row-level security would scope them, then by
+ * key and layer ("key" for the Silo, "key@scope" for a place). It refuses what Silo migrations 0001 and
+ * 0002 refuse (a version out of sequence per key and scope), so the service cannot rely on the database alone.
  */
 final class InMemorySettingRecords implements Records
 {
-    /** @var array<string, array<string, list<array<string, mixed>>>> silo => key => versions, oldest first */
+    /** @var array<string, array<string, list<array<string, mixed>>>> silo => key[@scope] => versions, oldest first */
     public array $versions = [];
     /** @var array<string, array<string, array<string, mixed>>> silo => ref => secret row */
     public array $secrets = [];
@@ -36,26 +36,52 @@ final class InMemorySettingRecords implements Records
     {
     }
 
-    public function latest(WorkTransaction $tx, string $key): ?array
+    private static function slot(string $key, ?string $scope): string
     {
-        $v = $this->versions[$this->silo][$key] ?? [];
+        return $scope === null ? $key : $key . '@' . $scope;
+    }
+
+    public function latest(WorkTransaction $tx, string $key, ?string $scope): ?array
+    {
+        $v = $this->versions[$this->silo][self::slot($key, $scope)] ?? [];
 
         return $v === [] ? null : end($v);
     }
 
-    public function allLatest(WorkTransaction $tx): array
+    public function allLatest(WorkTransaction $tx, ?string $scope): array
     {
-        return array_map(static fn (array $v): array => end($v), $this->versions[$this->silo] ?? []);
+        $out = [];
+        foreach ($this->versions[$this->silo] ?? [] as $versions) {
+            $last = end($versions);
+            if (($last['scope'] ?? null) === $scope) {
+                $out[$last['key']] = $last;
+            }
+        }
+
+        return $out;
     }
 
-    public function versions(WorkTransaction $tx, string $key): array
+    public function versions(WorkTransaction $tx, string $key, ?string $scope): array
     {
-        return array_reverse($this->versions[$this->silo][$key] ?? []);
+        return array_reverse($this->versions[$this->silo][self::slot($key, $scope)] ?? []);
     }
 
-    public function version(WorkTransaction $tx, string $key, int $version): ?array
+    public function overrides(WorkTransaction $tx, string $key): array
     {
-        foreach ($this->versions[$this->silo][$key] ?? [] as $v) {
+        $out = [];
+        foreach ($this->versions[$this->silo] ?? [] as $versions) {
+            $last = end($versions);
+            if ($last['key'] === $key && isset($last['scope']) && $last['value'] !== null) {
+                $out[] = $last;
+            }
+        }
+
+        return $out;
+    }
+
+    public function version(WorkTransaction $tx, string $key, ?string $scope, int $version): ?array
+    {
+        foreach ($this->versions[$this->silo][self::slot($key, $scope)] ?? [] as $v) {
             if ($v['version'] === $version) {
                 return $v;
             }
@@ -66,11 +92,12 @@ final class InMemorySettingRecords implements Records
 
     public function addVersion(WorkTransaction $tx, array $version): void
     {
-        $expected = \count($this->versions[$this->silo][$version['key']] ?? []) + 1;
+        $slot = self::slot($version['key'], $version['scope'] ?? null);
+        $expected = \count($this->versions[$this->silo][$slot] ?? []) + 1;
         if ($version['version'] !== $expected || $version['silo_id'] !== $this->silo) {
             throw new \LogicException("version {$version['version']} out of sequence (expected {$expected})");
         }
-        $this->versions[$this->silo][$version['key']][] = $version;
+        $this->versions[$this->silo][$slot][] = $version;
     }
 
     public function secret(WorkTransaction $tx, string $ref): ?array

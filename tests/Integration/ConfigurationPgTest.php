@@ -34,6 +34,8 @@ final class ConfigurationPgTest extends PgTestCase
                 'max_items' => 10, 'item_max_length' => 20],
             ['key' => 'shop.payouts.minimum_display', 'type' => 'money', 'description' => 'Shown minimum.', 'default' => ['amount' => '5000', 'currency' => 'ZAR'],
                 'overridable_at' => ['silo'], 'sensitive' => false, 'currency' => 'ZAR', 'min_amount' => '0', 'max_amount' => '100000'],
+            ['key' => 'shop.payments.card_enabled', 'type' => 'boolean', 'description' => 'Card payments.', 'default' => true,
+                'overridable_at' => ['silo', 'scope'], 'sensitive' => false, 'scope_type' => 'branch'],
         ];
         $this->settings = new SiloSettings(self::work(), new Authorizer(), new Approvals(), self::$clock, new PgRecords(), new Definitions($defs), 0);
         $this->sealed = new SealedSecrets(self::work(), new Authorizer(), self::$clock, new PgRecords(), ['k1' => str_repeat('m', 32)], 'k1');
@@ -57,7 +59,56 @@ final class ConfigurationPgTest extends PgTestCase
         self::assertSame([3, 2, 1], array_column($this->settings->versions($a, 'shop.codes.daily_cap'), 'version'));
         self::assertSame(10, $this->settings->value(Contexts::service('SILO-CONF-B'), 'shop.codes.daily_cap'), 'another Silo sees the default');
         self::assertSame([], $this->settings->versions(Contexts::service('SILO-CONF-B'), 'shop.codes.daily_cap'));
-        self::assertSame(5, (int) self::$admin->query("SELECT count(*) FROM silokit_outbox_messages WHERE event->>'event_type' = 'SettingChanged'")->fetchColumn());
+        self::assertSame(10, (int) self::$admin->query("SELECT count(*) FROM silokit_outbox_messages WHERE event->>'event_type' = 'SettingChanged'")->fetchColumn(), 'v1 and v2');
+    }
+
+    public function testPlacesHaveTheirOwnValuesAndHistoryAndStayInTheirSilo(): void
+    {
+        $a = Contexts::service('SILO-CONF-F');
+        $card = 'shop.payments.card_enabled';
+        $this->settings->set($a, ['key' => $card, 'value' => false, 'reason' => 'x'], self::key());
+        $p1 = $this->settings->set($a, ['key' => $card, 'scope' => 'branch:park', 'value' => true, 'reason' => 'x'], self::key());
+        $this->settings->set($a, ['key' => $card, 'scope' => 'branch:park', 'value' => false, 'reason' => 'x'], self::key());
+        $this->settings->set($a, ['key' => $card, 'scope' => 'branch:mbare', 'value' => true, 'reason' => 'x'], self::key());
+        $this->settings->clear($a, ['key' => $card, 'scope' => 'branch:mbare', 'reason' => 'x'], self::key());
+        $this->settings->rollback($a, ['key' => $card, 'scope' => 'branch:park', 'version' => 1, 'reason' => 'x'], self::key());
+
+        self::assertSame([1, 'branch:park'], [$p1['version'], $p1['scope']]);
+        self::assertTrue($this->settings->value($a, $card, 'branch:park'));
+        self::assertFalse($this->settings->value($a, $card, 'branch:mbare'), 'cleared: the Silo value');
+        self::assertFalse($this->settings->value($a, $card));
+        self::assertSame([3, 2, 1], array_column($this->settings->versions($a, $card, 'branch:park'), 'version'));
+        self::assertSame([1], array_column($this->settings->versions($a, $card), 'version'));
+        self::assertSame(['branch:park'], array_column($this->settings->overrides($a, $card)['overrides'], 'scope'));
+        self::assertSame('scope', $this->settings->setting($a, $card, 'branch:park')['source']);
+        self::assertTrue($this->settings->value(Contexts::service('SILO-CONF-G'), $card, 'branch:park'), 'another Silo: the default');
+        self::assertSame([], $this->settings->overrides(Contexts::service('SILO-CONF-G'), $card)['overrides']);
+        self::assertSame(5, (int) self::$admin->query("SELECT count(*) FROM silokit_outbox_messages WHERE event->>'event_type' = 'SettingChanged'
+            AND event->'data'->>'layer' = 'scope' AND event->'data'->>'scope' IS NOT NULL")->fetchColumn());
+
+        $insert = "INSERT INTO configuration_place_versions (silo_id, version_id, scope, key, version, change, value, reason, changed_by)
+            VALUES ('SILO-CONF-F', ?, ?, ?, ?, 'set', 'true'::jsonb, 'x', ?)";
+        $id = static fn (): string => \SiloKit\Contracts\Identifier\Id::generate(\SiloKit\Contracts\Identifier\IdType::SettingVersion)->value;
+        foreach ([
+            [$id(), 'branch:park', $card, 5, $p1['changed_by']],   // a gap in the place's history
+            [$id(), 'branch:new', $card, 2, $p1['changed_by']],    // a new place starts at 1
+            [$id(), 'branch:*', $card, 1, $p1['changed_by']],      // never a wildcard
+            [$id(), 'Branch:park', $card, 1, $p1['changed_by']],   // lowercase only
+        ] as $params) {
+            try {
+                self::$admin->prepare($insert)->execute($params);
+                self::fail('accepted: ' . json_encode($params));
+            } catch (\PDOException $e) {
+                self::assertSame('23514', $e->getCode(), json_encode($params) . ' ' . $e->getMessage());
+            }
+        }
+        self::$admin->prepare($insert)->execute([$id(), 'branch:new', $card, 1, $p1['changed_by']]);
+        try {
+            self::$admin->prepare('DELETE FROM configuration_place_versions WHERE version_id = ?')->execute([$p1['version_id']]);
+            self::fail('a place version was removed');
+        } catch (\PDOException $e) {
+            self::assertSame('23514', $e->getCode());
+        }
     }
 
     public function testSecretsAreSealedInTheDatabaseAndStayInTheirSilo(): void

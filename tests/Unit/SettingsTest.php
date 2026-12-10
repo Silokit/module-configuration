@@ -65,13 +65,16 @@ final class SettingsTest extends ConfigurationTestCase
         self::assertSame(['value' => 5], $this->work->audit[1]['before']);
         self::assertSame(['value' => 5, 'version' => 1, 'change' => 'set'], $this->work->audit[0]['after']);
         self::assertSame('Pilot cap.', $this->work->audit[0]['reason']);
-        self::assertSame(array_fill(0, 5, 'SettingChanged'), $this->work->eventTypes());
+        self::assertSame(array_fill(0, 10, 'SettingChanged'), $this->work->eventTypes(), 'a Silo-layer change publishes v1 and v2 (D51 S4)');
+        self::assertSame([1, 2, 1, 2, 1, 2, 1, 2, 1, 2], array_map(static fn ($e) => $e->version, $this->work->events));
         self::assertSame(['key' => 'shop.codes.daily_cap', 'owner' => 'shop', 'layer' => 'silo', 'version' => 3, 'change' => 'rollback', 'sensitive' => false],
-            $this->work->events[2]->data);
+            $this->work->events[4]->data);
+        self::assertSame(['key' => 'shop.codes.daily_cap', 'owner' => 'shop', 'layer' => 'silo', 'scope' => null, 'version' => 3, 'change' => 'rollback', 'sensitive' => false],
+            $this->work->events[5]->data);
         foreach ($this->work->events as $e) {
             self::assertArrayNotHasKey('value', $e->data);
         }
-        self::assertSame([1, 2, 3, 4, 5], array_map(static fn ($e) => $e->aggregateSequence, $this->work->events));
+        self::assertSame([1, 1, 2, 2, 3, 3, 4, 4, 5, 5], array_map(static fn ($e) => $e->aggregateSequence, $this->work->events));
     }
 
     public function testAReplayReturnsTheSameVersionAndAnotherRequestUnderTheKeyConflicts(): void

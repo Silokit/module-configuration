@@ -9,7 +9,7 @@ use SiloKit\Contracts\Database\WorkTransaction;
 use SiloKit\Contracts\Time\Timestamp;
 
 /**
- * Settings and secrets in the Silo database (Silo migration 0001), through Core's unit of work: row-level
+ * Settings and secrets in the Silo database (Silo migrations 0001, 0002), through Core's unit of work: row-level
  * security scopes every statement to the context Silo.
  *
  * @internal
@@ -26,49 +26,82 @@ final class PgRecords implements Records
             ->execute(['n' => $name]);
     }
 
-    public function latest(WorkTransaction $tx, string $key): ?array
+    /**
+     * The Silo layer lives in configuration_versions (0001), each place's in configuration_place_versions
+     * (0002): one statement shape for both, with a scope condition for places.
+     *
+     * @return array{0: string, 1: string, 2: array<string, string>} table, extra condition, extra parameters
+     */
+    private static function layer(?string $scope): array
     {
-        $q = $tx->connection()->prepare('SELECT ' . self::VERSION . ' FROM configuration_versions WHERE key = :k ORDER BY version DESC LIMIT 1');
-        $q->execute(['k' => $key]);
+        return $scope === null
+            ? ['configuration_versions', '', []]
+            : ['configuration_place_versions', ' AND scope = :s', ['s' => $scope]];
+    }
+
+    private static function columns(?string $scope): string
+    {
+        return self::VERSION . ($scope === null ? ', NULL AS scope' : ', scope');
+    }
+
+    public function latest(WorkTransaction $tx, string $key, ?string $scope): ?array
+    {
+        [$table, $where, $params] = self::layer($scope);
+        $q = $tx->connection()->prepare('SELECT ' . self::columns($scope) . " FROM {$table} WHERE key = :k{$where} ORDER BY version DESC LIMIT 1");
+        $q->execute(['k' => $key] + $params);
         $row = $q->fetch(\PDO::FETCH_ASSOC);
 
         return $row === false ? null : self::version_($row);
     }
 
-    public function allLatest(WorkTransaction $tx): array
+    public function allLatest(WorkTransaction $tx, ?string $scope): array
     {
-        $rows = $tx->connection()->query('SELECT DISTINCT ON (key) ' . self::VERSION . ' FROM configuration_versions ORDER BY key, version DESC')
-            ->fetchAll(\PDO::FETCH_ASSOC);
+        [$table, $where, $params] = self::layer($scope);
+        $q = $tx->connection()->prepare('SELECT DISTINCT ON (key) ' . self::columns($scope) . " FROM {$table} WHERE true{$where} ORDER BY key, version DESC");
+        $q->execute($params);
         $out = [];
-        foreach ($rows as $row) {
+        foreach ($q->fetchAll(\PDO::FETCH_ASSOC) as $row) {
             $out[$row['key']] = self::version_($row);
         }
 
         return $out;
     }
 
-    public function versions(WorkTransaction $tx, string $key): array
+    public function versions(WorkTransaction $tx, string $key, ?string $scope): array
     {
-        $q = $tx->connection()->prepare('SELECT ' . self::VERSION . ' FROM configuration_versions WHERE key = :k ORDER BY version DESC');
-        $q->execute(['k' => $key]);
+        [$table, $where, $params] = self::layer($scope);
+        $q = $tx->connection()->prepare('SELECT ' . self::columns($scope) . " FROM {$table} WHERE key = :k{$where} ORDER BY version DESC");
+        $q->execute(['k' => $key] + $params);
 
         return array_map(self::version_(...), $q->fetchAll(\PDO::FETCH_ASSOC));
     }
 
-    public function version(WorkTransaction $tx, string $key, int $version): ?array
+    public function version(WorkTransaction $tx, string $key, ?string $scope, int $version): ?array
     {
-        $q = $tx->connection()->prepare('SELECT ' . self::VERSION . ' FROM configuration_versions WHERE key = :k AND version = :v');
-        $q->execute(['k' => $key, 'v' => $version]);
+        [$table, $where, $params] = self::layer($scope);
+        $q = $tx->connection()->prepare('SELECT ' . self::columns($scope) . " FROM {$table} WHERE key = :k{$where} AND version = :v");
+        $q->execute(['k' => $key, 'v' => $version] + $params);
         $row = $q->fetch(\PDO::FETCH_ASSOC);
 
         return $row === false ? null : self::version_($row);
     }
 
+    public function overrides(WorkTransaction $tx, string $key): array
+    {
+        $q = $tx->connection()->prepare('SELECT * FROM (SELECT DISTINCT ON (scope) ' . self::VERSION . ', scope FROM configuration_place_versions
+            WHERE key = :k ORDER BY scope, version DESC) latest WHERE value IS NOT NULL ORDER BY scope');
+        $q->execute(['k' => $key]);
+
+        return array_map(self::version_(...), $q->fetchAll(\PDO::FETCH_ASSOC));
+    }
+
     public function addVersion(WorkTransaction $tx, array $v): void
     {
-        $tx->connection()->prepare('INSERT INTO configuration_versions (version_id, key, version, change, value, previous_value, rolled_back_to,
-                reason, changed_by, change_id, created_at)
-            VALUES (:id, :key, :version, :change, :value::jsonb, :previous::jsonb, :rolled, :reason, :by, :change_id, :at)')->execute([
+        $scope = $v['scope'] ?? null;
+        [$table, , $params] = self::layer($scope);
+        $tx->connection()->prepare("INSERT INTO {$table} (version_id, key, version, change, value, previous_value, rolled_back_to,
+                reason, changed_by, change_id, created_at" . ($scope === null ? '' : ', scope') . ')
+            VALUES (:id, :key, :version, :change, :value::jsonb, :previous::jsonb, :rolled, :reason, :by, :change_id, :at' . ($scope === null ? '' : ', :s') . ')')->execute($params + [
             'id' => $v['version_id'], 'key' => $v['key'], 'version' => $v['version'], 'change' => $v['change'],
             'value' => $v['value'] === null ? null : json_encode($v['value'], self::JSON),
             'previous' => $v['previous_value'] === null ? null : json_encode($v['previous_value'], self::JSON),
@@ -131,8 +164,8 @@ final class PgRecords implements Records
     {
         $json = static fn (?string $v): mixed => $v === null ? null : json_decode($v, true, flags: JSON_THROW_ON_ERROR);
 
-        return [
-            'version_id' => $r['version_id'], 'silo_id' => $r['silo_id'], 'key' => $r['key'], 'version' => (int) $r['version'], 'change' => $r['change'],
+        return ['version_id' => $r['version_id'], 'silo_id' => $r['silo_id']] + ($r['scope'] === null ? [] : ['scope' => $r['scope']]) + [
+            'key' => $r['key'], 'version' => (int) $r['version'], 'change' => $r['change'],
             'value' => $json($r['value']), 'previous_value' => $json($r['previous_value']),
             'rolled_back_to' => $r['rolled_back_to'] === null ? null : (int) $r['rolled_back_to'], 'reason' => $r['reason'],
             'changed_by' => $r['changed_by'], 'change_id' => $r['change_id'],
