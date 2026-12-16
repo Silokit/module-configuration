@@ -2,6 +2,14 @@
 
 ## Unreleased (0.1.0-dev)
 
+- **Settings in the caller's unit of work (D63, amendment v12.1.30).** `SiloSettings::setIn` and `clearIn`
+  (module-core-contracts `Settings`, 7b7a573) make the same change as `set`/`clear` inside a `WorkTransaction`
+  the caller already holds: the version, audit record, outbox event and idempotency record commit or roll back
+  with the caller's work. The context must be the unit of work's Silo (`silokit_current_silo()`), else
+  VALIDATION_FAILED. The per-Silo cache is dropped before and after the change, so a rolled-back change is
+  never served. `set`/`clear` and `setIn`/`clearIn` share one body and one operation, so the same key replays
+  across them. 60 tests, including 5 PostgreSQL tests, pass on PostgreSQL 16 (Docker), 16 Dec 2026.
+
 - **Settings per place (D51, amendment v12.1.18).** Contracts pinned at `951297a` (configuration 0.2.0). A
   definition may name a `scope_type`; `SiloSettings` resolves default < application < Silo < place for a read
   that names a place of that type, changes a place's value through `set`/`clear`/`rollback` with `scope`

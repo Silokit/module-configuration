@@ -111,6 +111,51 @@ final class ConfigurationPgTest extends PgTestCase
         }
     }
 
+    /** D63: setIn and clearIn commit or roll back with the caller's own unit of work. */
+    public function testSetInAndClearInLiveAndDieWithTheCallersUnitOfWork(): void
+    {
+        $a = Contexts::service('SILO-CONF-H');
+        $card = 'shop.payments.card_enabled';
+        $work = self::work();
+        $events = static fn (): int => (int) self::$admin->query("SELECT count(*) FROM silokit_outbox_messages WHERE silo_id = 'SILO-CONF-H'")->fetchColumn();
+        $key = self::key();
+        try {
+            $work->run($a, function ($tx) use ($a, $card, $key): void {
+                $this->settings->setIn($tx, $a, ['key' => $card, 'scope' => 'branch:park', 'value' => false, 'reason' => 'Off for the night.'], $key);
+                throw new \RuntimeException('the caller fails after the change');
+            });
+            self::fail('the caller failed');
+        } catch (\RuntimeException $e) {
+            self::assertSame('the caller fails after the change', $e->getMessage());
+        }
+        self::assertTrue($this->settings->value($a, $card, 'branch:park'), 'rolled back: the default');
+        self::assertSame([], $this->settings->versions($a, $card, 'branch:park'));
+        self::assertSame(0, $events(), 'no event');
+
+        $v = $work->run($a, fn ($tx): array => $this->settings->setIn($tx, $a, ['key' => $card, 'scope' => 'branch:park', 'value' => false, 'reason' => 'Off for the night.'], $key));
+        self::assertSame([1, 'branch:park', false], [$v['version'], $v['scope'], $v['value']], 'the same key works once the first try rolled back');
+        self::assertFalse($this->settings->value($a, $card, 'branch:park'));
+        self::assertSame(1, $events());
+        $again = $work->run($a, fn ($tx): array => $this->settings->setIn($tx, $a, ['key' => $card, 'scope' => 'branch:park', 'value' => false, 'reason' => 'Off for the night.'], $key));
+        self::assertSame($v['version_id'], $again['version_id'], 'replayed');
+        self::assertSame($v['version_id'], $this->settings->set($a, ['key' => $card, 'scope' => 'branch:park', 'value' => false, 'reason' => 'Off for the night.'], $key)['version_id'],
+            'set() replays setIn(): one operation');
+
+        try {
+            $work->run($a, fn ($tx): array => $this->settings->setIn($tx, Contexts::service('SILO-CONF-I'), ['key' => $card, 'value' => false, 'reason' => 'x'], self::key()));
+            self::fail('another Silo\'s context inside this unit of work');
+        } catch (\SiloKit\Contracts\Error\ContractViolation|SiloKitException $e) {
+            self::assertStringContainsString('not the Silo of this unit of work', $e->getMessage());
+        }
+        self::assertSame([], $this->settings->versions(Contexts::service('SILO-CONF-I'), $card));
+
+        $c = $work->run($a, fn ($tx): array => $this->settings->clearIn($tx, $a, ['key' => $card, 'scope' => 'branch:park', 'reason' => 'Back on.'], self::key()));
+        self::assertSame([2, 'clear'], [$c['version'], $c['change']]);
+        self::assertTrue($this->settings->value($a, $card, 'branch:park'));
+        self::assertSame(2, (int) self::$admin->query("SELECT count(*) FROM silokit_audit_records WHERE silo_id = 'SILO-CONF-H' AND record->>'action' = 'CONFIGURE'")->fetchColumn(),
+            'audited in the caller\'s unit of work');
+    }
+
     public function testSecretsAreSealedInTheDatabaseAndStayInTheirSilo(): void
     {
         $a = Contexts::service('SILO-CONF-C');

@@ -138,6 +138,27 @@ final class SiloSettings implements Settings
 
     public function set(SiloContext $context, array $request, IdempotencyKey $key): array
     {
+        return $this->change($context, 'setSetting', $request, $key, ...$this->setRequest($request));
+    }
+
+    public function setIn(WorkTransaction $tx, SiloContext $context, array $request, IdempotencyKey $key): array
+    {
+        return $this->changeIn($tx, $context, 'setSetting', $request, $key, ...$this->setRequest($request));
+    }
+
+    public function clear(SiloContext $context, array $request, IdempotencyKey $key): array
+    {
+        return $this->change($context, 'clearSetting', $request, $key, ...$this->clearRequest($request));
+    }
+
+    public function clearIn(WorkTransaction $tx, SiloContext $context, array $request, IdempotencyKey $key): array
+    {
+        return $this->changeIn($tx, $context, 'clearSetting', $request, $key, ...$this->clearRequest($request));
+    }
+
+    /** @return array{0: array<string, mixed>, 1: callable} the definition and the decision of a set request */
+    private function setRequest(array $request): array
+    {
         $this->shape($request, ['key', 'value', 'reason'], ['change_id', 'scope']);
         $d = $this->overridable($request['key'], $request['scope'] ?? null);
         try {
@@ -146,15 +167,16 @@ final class SiloSettings implements Settings
             throw ContractViolation::validation("That value does not fit setting {$d['key']}.");
         }
 
-        return $this->change($context, 'setSetting', $request, $key, $d, fn (?array $latest): array => ['set', $value, null]);
+        return [$d, static fn (?array $latest): array => ['set', $value, null]];
     }
 
-    public function clear(SiloContext $context, array $request, IdempotencyKey $key): array
+    /** @return array{0: array<string, mixed>, 1: callable} the definition and the decision of a clear request */
+    private function clearRequest(array $request): array
     {
         $this->shape($request, ['key', 'reason'], ['change_id', 'scope']);
         $d = $this->overridable($request['key'], $request['scope'] ?? null);
 
-        return $this->change($context, 'clearSetting', $request, $key, $d, function (?array $latest) use ($d, $request): array {
+        return [$d, static function (?array $latest) use ($d, $request): array {
             if ($latest === null || $latest['value'] === null) {
                 throw ContractViolation::validation(isset($request['scope'])
                     ? "Setting {$d['key']} has no override for {$request['scope']} to clear."
@@ -162,7 +184,7 @@ final class SiloSettings implements Settings
             }
 
             return ['clear', null, null];
-        });
+        }];
     }
 
     public function rollback(SiloContext $context, array $request, IdempotencyKey $key): array
@@ -199,50 +221,75 @@ final class SiloSettings implements Settings
      */
     private function change(SiloContext $context, string $operation, array $request, IdempotencyKey $key, array $d, callable $decide): array
     {
+        $result = $this->work->run($context, fn (WorkTransaction $tx): array => $this->changeBody($tx, $context, $operation, $request, $key, $d, $decide));
+        $this->dropCache($context);
+
+        return $result;
+    }
+
+    /**
+     * change(), inside the caller's unit of work (D63). The cache is dropped at once (Q3): a dropped cache costs a
+     * fresh read, never a value served before it commits.
+     */
+    private function changeIn(WorkTransaction $tx, SiloContext $context, string $operation, array $request, IdempotencyKey $key, array $d, callable $decide): array
+    {
+        $silo = $tx->connection()->query('SELECT silokit_current_silo()')->fetchColumn();
+        if ($silo !== $context->siloId->value) {
+            throw ContractViolation::validation('The context is not the Silo of this unit of work.');
+        }
+        $this->dropCache($context);
+        $result = $this->changeBody($tx, $context, $operation, $request, $key, $d, $decide);
+        $this->dropCache($context);
+
+        return $result;
+    }
+
+    private function changeBody(WorkTransaction $tx, SiloContext $context, string $operation, array $request, IdempotencyKey $key, array $d, callable $decide): array
+    {
         $requestHash = CanonicalJson::digest(['operation' => $operation, 'request' => $request + ['change_id' => null]]);
-        $result = $this->work->run($context, function (WorkTransaction $tx) use ($context, $operation, $request, $key, $d, $decide, $requestHash): array {
-            $scope = $request['scope'] ?? null;
-            $this->records->lock($tx, 'setting:' . $d['key'] . ($scope === null ? '' : '@' . $scope));
-            $prior = $this->records->request($tx, $context->principal->id()->value, $operation, $key->hash());
-            if ($prior !== null) {
-                if (!hash_equals($prior['request_hash'], $requestHash)) {
-                    throw new SiloKitException(ErrorCode::IdempotencyConflict, 'This idempotency key was used for a different request.');
-                }
-
-                return $prior['result'];
+        $scope = $request['scope'] ?? null;
+        $this->records->lock($tx, 'setting:' . $d['key'] . ($scope === null ? '' : '@' . $scope));
+        $prior = $this->records->request($tx, $context->principal->id()->value, $operation, $key->hash());
+        if ($prior !== null) {
+            if (!hash_equals($prior['request_hash'], $requestHash)) {
+                throw new SiloKitException(ErrorCode::IdempotencyConflict, 'This idempotency key was used for a different request.');
             }
-            $this->authorize($context, 'CONFIGURE', $d['key'], $scope, sensitive: true);
-            $latest = $this->records->latest($tx, $d['key'], $scope);
-            [$change, $value, $rolledBackTo] = $decide($latest, $tx);
-            $changeId = $request['change_id'] ?? null;
-            if ($d['sensitive']) {
-                $this->requireApproval($context, $d['key'], $scope, $value, $changeId);
-            } elseif ($changeId !== null) {
-                throw ContractViolation::validation("Setting {$d['key']} is not sensitive: it takes no change_id.");
-            }
-            $version = ['version_id' => Id::generate(IdType::SettingVersion)->value, 'silo_id' => $context->siloId->value]
-                + ($scope === null ? [] : ['scope' => $scope]) + [
-                'key' => $d['key'], 'version' => ($latest['version'] ?? 0) + 1, 'change' => $change, 'value' => $value, 'previous_value' => $latest['value'] ?? null,
-                'rolled_back_to' => $rolledBackTo, 'reason' => $request['reason'], 'changed_by' => $context->principal->id()->value,
-                'change_id' => $changeId, 'created_at' => $this->clock->now()->toString(),
-            ];
-            $this->records->addVersion($tx, $version);
-            $place = $scope === null ? [] : ['scope' => $scope];
-            $tx->audit()->record($context, 'CONFIGURE', 'setting', $d['key'], AuditResult::Success, $request['reason'],
-                $place + ['value' => $version['previous_value']], $place + ['value' => $value, 'version' => $version['version'], 'change' => $change]);
-            $this->publish($context, $tx, $d, $scope, $version['version'], $change);
-            $this->records->saveRequest($tx, $context->principal->id()->value, $operation, $key->hash(), $requestHash, $version);
 
-            return $version;
-        });
-        // Rule configuration.cache: this process sees its own change at once, at the Silo and every place.
+            return $prior['result'];
+        }
+        $this->authorize($context, 'CONFIGURE', $d['key'], $scope, sensitive: true);
+        $latest = $this->records->latest($tx, $d['key'], $scope);
+        [$change, $value, $rolledBackTo] = $decide($latest, $tx);
+        $changeId = $request['change_id'] ?? null;
+        if ($d['sensitive']) {
+            $this->requireApproval($context, $d['key'], $scope, $value, $changeId);
+        } elseif ($changeId !== null) {
+            throw ContractViolation::validation("Setting {$d['key']} is not sensitive: it takes no change_id.");
+        }
+        $version = ['version_id' => Id::generate(IdType::SettingVersion)->value, 'silo_id' => $context->siloId->value]
+            + ($scope === null ? [] : ['scope' => $scope]) + [
+            'key' => $d['key'], 'version' => ($latest['version'] ?? 0) + 1, 'change' => $change, 'value' => $value, 'previous_value' => $latest['value'] ?? null,
+            'rolled_back_to' => $rolledBackTo, 'reason' => $request['reason'], 'changed_by' => $context->principal->id()->value,
+            'change_id' => $changeId, 'created_at' => $this->clock->now()->toString(),
+        ];
+        $this->records->addVersion($tx, $version);
+        $place = $scope === null ? [] : ['scope' => $scope];
+        $tx->audit()->record($context, 'CONFIGURE', 'setting', $d['key'], AuditResult::Success, $request['reason'],
+            $place + ['value' => $version['previous_value']], $place + ['value' => $value, 'version' => $version['version'], 'change' => $change]);
+        $this->publish($context, $tx, $d, $scope, $version['version'], $change);
+        $this->records->saveRequest($tx, $context->principal->id()->value, $operation, $key->hash(), $requestHash, $version);
+
+        return $version;
+    }
+
+    /** Rule configuration.cache: this process sees its own change at once, at the Silo and every place. */
+    private function dropCache(SiloContext $context): void
+    {
         foreach (array_keys($this->cache) as $entry) {
             if (str_starts_with($entry, $context->siloId->value . "\0")) {
                 unset($this->cache[$entry]);
             }
         }
-
-        return $result;
     }
 
     /** SettingChanged.v2 for every change; v1 as well for a Silo-layer change while consumers migrate (D51 S4). */
